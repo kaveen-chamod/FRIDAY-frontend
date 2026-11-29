@@ -7,13 +7,17 @@ export default function HoloCore({
   onMic,
   connected,
   busy,
+  initializing = false,
 }) {
+  const isPending = busy || initializing;
   const intensity = Math.min(1, Math.max(0, level * 8));
   return (
     <section className={`panel holo-panel state-${state.toLowerCase()}`}>
       <div className="panel-heading">
         <div><span className="eyebrow">VOICE INTERFACE</span><h2>HOLO CORE</h2></div>
-        <span className="live-tag"><i /> {state}</span>
+        <span className="live-tag">
+          <i className={isPending ? "animate-pulse" : ""} /> {isPending ? "INITIALIZING" : state}
+        </span>
       </div>
       <div className="core-stage">
         <div className="core-orbit orbit-one" />
@@ -31,15 +35,31 @@ export default function HoloCore({
       </div>
       <div className="core-caption">
         <span className="core-status-dot" />
-        {state === "LISTENING" ? "LISTENING FOR YOUR VOICE" : state === "SPEAKING" ? "GENERATING VOICE RESPONSE" : connected ? "VOICE CHANNEL READY" : "AWAITING SECURE LINK"}
+        {isPending
+          ? "INITIALIZING MICROPHONE..."
+          : state === "LISTENING"
+            ? "LISTENING FOR YOUR VOICE"
+            : state === "SPEAKING"
+              ? "GENERATING VOICE RESPONSE"
+              : connected
+                ? "VOICE CHANNEL READY"
+                : "AWAITING SECURE LINK"}
       </div>
       <div className="core-controls">
-        <button className={`primary-button ${connected ? "button-quiet" : ""}`} onClick={connected ? onMic : onConnect} disabled={busy}>
-          {connected
-            ? state === "LISTENING"
-              ? <><MicOff size={16} /> {busy ? "CONNECTING..." : "STOP LISTENING"}</>
-              : <><Mic size={16} /> {busy ? "CONNECTING..." : "ENABLE MICROPHONE"}</>
-            : <><Radio size={16} /> CONNECT LIVE VOICE</>}
+        <button
+          className={`primary-button ${connected ? "button-quiet" : ""}`}
+          onClick={connected ? onMic : onConnect}
+          disabled={isPending}
+        >
+          {connected ? (
+            state === "LISTENING" ? (
+              <><MicOff size={16} /> {isPending ? "INITIALIZING..." : "STOP LISTENING"}</>
+            ) : (
+              <><Mic size={16} /> {isPending ? "INITIALIZING..." : "ENABLE MICROPHONE"}</>
+            )
+          ) : (
+            <><Radio size={16} /> {isPending ? "CONNECTING LIVE VOICE..." : "CONNECT LIVE VOICE"}</>
+          )}
         </button>
         {state === "SPEAKING" && <span className="speaking-indicator"><Volume2 size={14} /> AUDIO OUTPUT</span>}
       </div>

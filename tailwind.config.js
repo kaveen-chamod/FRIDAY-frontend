@@ -12,8 +12,8 @@ export default {
         "fiery-orange": "#b55933",
       },
       fontFamily: {
-        display: ["Orbitron", "monospace"],
-        body: ["Rajdhani", "sans-serif"],
+        display: ["Arial", "sans-serif"],
+        body: ["Arial", "sans-serif"],
       },
     },
   },

@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#0a121e" />
+      <stop offset="100%" stop-color="#05080d" />
+    </radialGradient>
+    <linearGradient id="cyan-glow" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#00f3ff" />
+      <stop offset="100%" stop-color="#0066cc" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="100" fill="url(#bg)" stroke="#00f3ff" stroke-width="8" stroke-opacity="0.4"/>
+  <circle cx="256" cy="256" r="180" fill="none" stroke="#00f3ff" stroke-width="4" stroke-dasharray="16, 8" stroke-opacity="0.6"/>
+  <circle cx="256" cy="256" r="140" fill="none" stroke="#00f3ff" stroke-width="2" stroke-opacity="0.3"/>
+  <!-- Central Stylized F.R.I.D.A.Y. Core Emblem -->
+  <polygon points="256,120 376,190 376,322 256,392 136,322 136,190" fill="none" stroke="url(#cyan-glow)" stroke-width="12"/>
+  <polygon points="256,160 336,206 336,306 256,352 176,306 176,206" fill="#00f3ff" fill-opacity="0.1" stroke="#00f3ff" stroke-width="4"/>
+  <circle cx="256" cy="256" r="32" fill="#00f3ff"/>
+  <circle cx="256" cy="256" r="48" fill="none" stroke="#00f3ff" stroke-width="3" stroke-opacity="0.8"/>
+</svg>

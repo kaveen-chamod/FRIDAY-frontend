@@ -39,10 +39,14 @@ export class FridaySockets {
     this.mediaStream = null;
     this.micAudioContext = null;
     this.playbackContext = null;
+    this.sourceNode = null;
     this.processor = null;
     this.silentOutput = null;
     this.playbackAt = 0;
     this.micEnabled = false;
+    this.micActivationPromise = null;
+    this.sessionStartingPromise = null;
+    this._lastLevelTime = 0;
   }
 
   ensurePlaybackContext() {
@@ -54,6 +58,17 @@ export class FridaySockets {
       void this.playbackContext.resume();
     }
     return this.playbackContext;
+  }
+
+  ensureMicAudioContext() {
+    if (!this.micAudioContext || this.micAudioContext.state === "closed") {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      this.micAudioContext = new AudioCtx();
+    }
+    if (this.micAudioContext.state === "suspended") {
+      void this.micAudioContext.resume();
+    }
+    return this.micAudioContext;
   }
 
   connectTelemetry() {
@@ -137,47 +152,153 @@ export class FridaySockets {
     });
   }
 
-  async startMicrophone() {
-    if (!this.live || this.live.readyState !== WebSocket.OPEN) {
-      throw new Error("Connect to live voice before enabling the microphone.");
+  async acquireMediaStream(timeoutMs = 10000) {
+    if (this.mediaStream && this.mediaStream.active) {
+      return this.mediaStream;
     }
-    this.ensurePlaybackContext();
-    this.mediaStream = await navigator.mediaDevices.getUserMedia({
+
+    const constraints = {
       audio: {
         channelCount: 1,
+        sampleRate: 16000,
         echoCancellation: true,
         noiseSuppression: true,
         autoGainControl: true,
-      }
+      },
+    };
+
+    let timer;
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = window.setTimeout(() => {
+        const err = new Error("Microphone activation timed out. Please check hardware permissions.");
+        err.name = "TimeoutError";
+        reject(err);
+      }, timeoutMs);
     });
 
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    this.micAudioContext = new AudioCtx();
-    const source = this.micAudioContext.createMediaStreamSource(this.mediaStream);
-    this.processor = this.micAudioContext.createScriptProcessor(4096, 1, 1);
-    this.silentOutput = this.micAudioContext.createGain();
+    try {
+      const stream = await Promise.race([
+        navigator.mediaDevices.getUserMedia(constraints),
+        timeoutPromise,
+      ]);
+      window.clearTimeout(timer);
+      this.mediaStream = stream;
+      return stream;
+    } catch (err) {
+      window.clearTimeout(timer);
+      if (err.name === "NotAllowedError" || err.name === "PermissionDeniedError") {
+        throw new Error("Microphone access was denied. Please allow microphone permissions in your browser.");
+      } else if (err.name === "NotFoundError" || err.name === "DevicesNotFoundError") {
+        throw new Error("No microphone device was detected on this system.");
+      } else if (err.name === "NotReadableError" || err.name === "TrackStartError") {
+        throw new Error("Microphone hardware is busy or in use by another application.");
+      } else if (err.name === "TimeoutError") {
+        throw new Error("Microphone request timed out. Please check your system audio settings.");
+      }
+      throw err;
+    }
+  }
+
+  attachMicrophoneStream(stream) {
+    const ctx = this.ensureMicAudioContext();
+    this.mediaStream = stream;
+
+    // Disconnect stale nodes before connecting new source
+    this.sourceNode?.disconnect();
+    this.processor?.disconnect();
+    this.silentOutput?.disconnect();
+
+    this.sourceNode = ctx.createMediaStreamSource(stream);
+    // Buffer size 2048 samples cuts buffer delay from 85.3ms down to 42.6ms at 48kHz
+    this.processor = ctx.createScriptProcessor(2048, 1, 1);
+    this.silentOutput = ctx.createGain();
     this.silentOutput.gain.value = 0;
 
+    let lastLevelTime = 0;
     this.processor.onaudioprocess = (event) => {
       if (!this.micEnabled || this.live?.readyState !== WebSocket.OPEN) return;
       const samples = downsampleTo16k(
         event.inputBuffer.getChannelData(0),
-        this.micAudioContext.sampleRate,
+        ctx.sampleRate,
       );
       const pcm = toPcm16(samples);
-      if (pcm.byteLength) this.live.send(pcm.buffer);
+      if (pcm.byteLength) {
+        this.live.send(pcm.buffer);
+      }
 
-      let sum = 0;
-      for (let i = 0; i < samples.length; i += 8) sum += samples[i] * samples[i];
-      this.callbacks.onInputLevel?.(Math.sqrt(sum / Math.max(1, Math.ceil(samples.length / 8))));
+      // Throttle input level calculation and notification to ~35ms (~28fps) to prevent React state thrashing
+      const now = performance.now();
+      if (now - lastLevelTime >= 35) {
+        lastLevelTime = now;
+        let sum = 0;
+        for (let i = 0; i < samples.length; i += 8) {
+          sum += samples[i] * samples[i];
+        }
+        this.callbacks.onInputLevel?.(Math.sqrt(sum / Math.max(1, Math.ceil(samples.length / 8))));
+      }
     };
 
-    source.connect(this.processor);
+    this.sourceNode.connect(this.processor);
     this.processor.connect(this.silentOutput);
-    this.silentOutput.connect(this.micAudioContext.destination);
+    this.silentOutput.connect(ctx.destination);
 
     this.micEnabled = true;
     this.callbacks.onListening?.(true);
+  }
+
+  /**
+   * High-Performance Concurrent Session Initiation:
+   * Concurrently connects WebSocket channel and acquires microphone stream
+   * while pre-warming Web Audio contexts in the synchronous user-gesture turn.
+   */
+  async startLiveSession(client = "web") {
+    if (this.sessionStartingPromise) {
+      return this.sessionStartingPromise;
+    }
+
+    this.sessionStartingPromise = (async () => {
+      // 1. Immediately warm AudioContexts during user gesture turn
+      this.ensurePlaybackContext();
+      this.ensureMicAudioContext();
+
+      // 2. Concurrently initiate WebSocket connection and Microphone acquisition
+      const [_, stream] = await Promise.all([
+        this.connectLive(client),
+        this.acquireMediaStream(),
+      ]);
+
+      // 3. Attach acquired stream to the already-warmed audio graph
+      this.attachMicrophoneStream(stream);
+      return true;
+    })();
+
+    try {
+      return await this.sessionStartingPromise;
+    } finally {
+      this.sessionStartingPromise = null;
+    }
+  }
+
+  async startMicrophone() {
+    if (!this.live || this.live.readyState !== WebSocket.OPEN) {
+      throw new Error("Connect to live voice before enabling the microphone.");
+    }
+    if (this.micEnabled) return;
+    if (this.micActivationPromise) return this.micActivationPromise;
+
+    this.micActivationPromise = (async () => {
+      this.ensurePlaybackContext();
+      this.ensureMicAudioContext();
+
+      const stream = await this.acquireMediaStream();
+      this.attachMicrophoneStream(stream);
+    })();
+
+    try {
+      await this.micActivationPromise;
+    } finally {
+      this.micActivationPromise = null;
+    }
   }
 
   stopMicrophone() {
@@ -186,16 +307,26 @@ export class FridaySockets {
       this.live.send(JSON.stringify({ type: "audio_end" }));
     }
     this.callbacks.onListening?.(false);
+    this.callbacks.onInputLevel?.(0);
+
+    // Disconnect audio processing nodes
+    this.sourceNode?.disconnect();
+    this.sourceNode = null;
     this.processor?.disconnect();
     this.processor = null;
     this.silentOutput?.disconnect();
     this.silentOutput = null;
-    this.mediaStream?.getTracks().forEach((track) => track.stop());
-    this.mediaStream = null;
-    if (this.micAudioContext && this.micAudioContext.state !== "closed") {
-      void this.micAudioContext.close();
+
+    // Stop and release all microphone hardware tracks immediately
+    if (this.mediaStream) {
+      this.mediaStream.getTracks().forEach((track) => track.stop());
+      this.mediaStream = null;
     }
-    this.micAudioContext = null;
+
+    // Suspend audio context instead of closing to allow near-zero-latency warm re-enable
+    if (this.micAudioContext && this.micAudioContext.state === "running") {
+      void this.micAudioContext.suspend();
+    }
   }
 
   sendText(text) {
@@ -239,6 +370,10 @@ export class FridaySockets {
 
   close() {
     this.stopMicrophone();
+    if (this.micAudioContext && this.micAudioContext.state !== "closed") {
+      void this.micAudioContext.close();
+    }
+    this.micAudioContext = null;
     if (this.playbackContext && this.playbackContext.state !== "closed") {
       void this.playbackContext.close();
     }
