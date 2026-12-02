@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from "react";
+import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import {
   Code2,
   Terminal,
@@ -17,6 +17,7 @@ import {
   Cloud,
   RefreshCw,
   Eye,
+  Copy,
   Send,
   History,
   Check,
@@ -154,7 +155,12 @@ export default function DevelopmentStudioView({ auth }) {
   const [selectedFile, setSelectedFile] = useState(null);
   const [fileContent, setFileContent] = useState("");
   const [fileLoading, setFileLoading] = useState(false);
+  const [fileError, setFileError] = useState("");
   const [fileMetadata, setFileMetadata] = useState(null);
+  const [inspectorTab, setInspectorTab] = useState("job"); // "job" | "file"
+  const [copiedFile, setCopiedFile] = useState(false);
+  const fileAbortRef = useRef(null);
+  const fileReqSeqRef = useRef(0);
 
   // Standalone Workspace Test Execution
   const [testingWorkspace, setTestingWorkspace] = useState(false);
@@ -246,7 +252,7 @@ export default function DevelopmentStudioView({ auth }) {
     try {
       const targetWsId = workspaceType === "laptop" ? selectedLaptopId : "cloud";
       if (targetWsId) {
-        const res = await api.inspectWorkspaceTree(auth, targetWsId, "");
+        const res = await api.inspectWorkspaceTree(auth, targetWsId, "", 5);
         if (res && Array.isArray(res.files) && res.files.length > 0) {
           setFileTree(res.files);
           return;
@@ -294,6 +300,37 @@ export default function DevelopmentStudioView({ auth }) {
     loadFileTree();
   }, [loadFileTree]);
 
+  // Reset open file preview cleanly when switching workspaces
+  useEffect(() => {
+    if (fileAbortRef.current) {
+      fileAbortRef.current.abort();
+      fileAbortRef.current = null;
+    }
+    fileReqSeqRef.current += 1;
+    setSelectedFile(null);
+    setFileContent("");
+    setFileMetadata(null);
+    setFileError("");
+    setFileLoading(false);
+    setCopiedFile(false);
+    setInspectorTab("job");
+  }, [workspaceType, selectedLaptopId]);
+
+  const closeFileViewer = useCallback(() => {
+    if (fileAbortRef.current) {
+      fileAbortRef.current.abort();
+      fileAbortRef.current = null;
+    }
+    fileReqSeqRef.current += 1;
+    setSelectedFile(null);
+    setFileContent("");
+    setFileMetadata(null);
+    setFileError("");
+    setFileLoading(false);
+    setCopiedFile(false);
+    setInspectorTab("job");
+  }, []);
+
   // Memoize hierarchical tree structure
   const hierarchicalTree = useMemo(() => buildFileTree(fileTree), [fileTree]);
 
@@ -315,42 +352,87 @@ export default function DevelopmentStudioView({ auth }) {
     }));
   };
 
-  // Read selected file & metadata
+  // Read selected file & metadata (strictly read-only via /read and /file-info)
   const handleSelectFile = async (filePath) => {
+    if (fileAbortRef.current) {
+      fileAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    fileAbortRef.current = controller;
+    const reqSeq = ++fileReqSeqRef.current;
+
     setSelectedFile(filePath);
+    setInspectorTab("file");
     setFileLoading(true);
+    setFileError("");
     setFileContent("");
     setFileMetadata(null);
+    setCopiedFile(false);
+
     const targetWsId = workspaceType === "laptop" ? selectedLaptopId : "cloud";
-    try {
-      if (targetWsId) {
-        try {
-          const res = await api.readWorkspaceFile(auth, targetWsId, filePath);
-          setFileContent(res?.content || "");
-          try {
-            const info = await api.getWorkspaceFileInfo(auth, targetWsId, filePath);
-            setFileMetadata(info);
-          } catch {
-            setFileMetadata({
-              path: filePath,
-              size: res?.size,
-              sha256: res?.sha256,
-              is_redacted: res?.is_redacted,
-            });
-          }
-        } catch (readErr) {
-          if (workspaceType === "cloud") {
-            const res = await api.explainCode(auth, filePath, "cloud", null, "Read file preview");
-            setFileContent(res?.explanation || "# File preview available via backend.");
-          } else {
-            throw readErr;
-          }
-        }
-      }
-    } catch (err) {
-      setFileContent(`[Error reading file]: ${err.message || "Failed to load content."}`);
-    } finally {
+    if (!targetWsId) {
+      setFileError("Select an online workspace before inspecting files.");
       setFileLoading(false);
+      return;
+    }
+
+    try {
+      const [readRes, infoRes] = await Promise.allSettled([
+        api.readWorkspaceFile(auth, targetWsId, filePath, controller.signal),
+        api.getWorkspaceFileInfo(auth, targetWsId, filePath, controller.signal),
+      ]);
+
+      if (fileReqSeqRef.current !== reqSeq || controller.signal.aborted) {
+        return;
+      }
+
+      if (readRes.status === "rejected") {
+        const err = readRes.reason;
+        if (err?.name === "AbortError" || err?.status === 408 && controller.signal.aborted) {
+          return;
+        }
+        setFileError(err?.message || "Failed to load file content.");
+        if (infoRes.status === "fulfilled" && infoRes.value?.exists) {
+          setFileMetadata({
+            path: infoRes.value.path || filePath,
+            size: infoRes.value.size,
+            sha256: infoRes.value.sha256,
+            mtime: infoRes.value.mtime,
+            is_redacted: false,
+          });
+        }
+        return;
+      }
+
+      const data = readRes.value || {};
+      const info = infoRes.status === "fulfilled" ? infoRes.value || {} : {};
+      setFileContent(data.content ?? "");
+      setFileMetadata({
+        path: data.path || filePath,
+        size: data.size ?? info.size,
+        sha256: data.sha256 || info.sha256,
+        mtime: info.mtime,
+        is_redacted: Boolean(data.is_redacted),
+      });
+    } catch (err) {
+      if (fileReqSeqRef.current === reqSeq && err?.name !== "AbortError") {
+        setFileError(err?.message || "Failed to load file content.");
+      }
+    } finally {
+      if (fileReqSeqRef.current === reqSeq) {
+        setFileLoading(false);
+      }
+    }
+  };
+
+  const handleCopyFileContent = async () => {
+    if (!fileContent) return;
+    try {
+      await navigator.clipboard.writeText(fileContent);
+      setCopiedFile(true);
+      window.setTimeout(() => setCopiedFile(false), 1800);
+    } catch {
+      // Clipboard API may be unavailable in restricted contexts
     }
   };
 
@@ -390,6 +472,7 @@ export default function DevelopmentStudioView({ auth }) {
       const targetLaptop = workspaceType === "laptop" ? selectedLaptopId : null;
       const newJob = await api.createDevRequest(auth, promptInput.trim(), workspaceType, targetLaptop);
       setActiveJob(newJob);
+      setInspectorTab("job");
       setPromptInput("");
       // Poll for completion
       const pollInterval = setInterval(async () => {
@@ -413,6 +496,7 @@ export default function DevelopmentStudioView({ auth }) {
 
   // Select a recovered workspace patch directly
   const handleSelectWorkspacePatch = (patch) => {
+    setInspectorTab("job");
     setActiveJob({
       job_id: patch.patch_id,
       patch_id: patch.patch_id,
@@ -736,9 +820,9 @@ export default function DevelopmentStudioView({ auth }) {
               {jobs.map((j) => (
                 <button
                   key={j.job_id}
-                  onClick={() => setActiveJob(j)}
+                  onClick={() => { setActiveJob(j); setInspectorTab("job"); }}
                   className={`w-full p-2.5 rounded-lg text-left border transition-all ${
-                    activeJob?.job_id === j.job_id
+                    activeJob?.job_id === j.job_id && inspectorTab === "job"
                       ? "bg-slate-800/80 border-cyan-500/40 shadow-sm"
                       : "bg-slate-950/40 border-slate-800/60 hover:border-slate-700"
                   }`}
@@ -869,9 +953,133 @@ export default function DevelopmentStudioView({ auth }) {
             </div>
           </form>
 
-          {/* Active Job Inspector & Diff Viewer */}
+          {/* Active Job Inspector & Read-Only File Content Viewer */}
           <div className="flex-1 flex flex-col p-4 rounded-xl bg-slate-900/80 border border-slate-800 shadow-xl backdrop-blur-md overflow-hidden min-h-[420px]">
-            {activeJob ? (
+            {activeJob && selectedFile && (
+              <div className="flex items-center justify-between pb-3 mb-3 border-b border-slate-800/80 gap-2 flex-wrap">
+                <div className="inline-flex p-1 rounded-lg bg-slate-950 border border-slate-800">
+                  <button
+                    type="button"
+                    onClick={() => setInspectorTab("file")}
+                    className={`flex items-center space-x-1.5 px-3 py-1 rounded-md text-xs font-semibold transition-all ${
+                      inspectorTab === "file"
+                        ? "bg-cyan-500/20 text-cyan-300 border border-cyan-500/40"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                    <span className="truncate max-w-[180px]">File: {selectedFile.split("/").pop()}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setInspectorTab("job")}
+                    className={`flex items-center space-x-1.5 px-3 py-1 rounded-md text-xs font-semibold transition-all ${
+                      inspectorTab === "job"
+                        ? "bg-cyan-500/20 text-cyan-300 border border-cyan-500/40"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    <Code2 className="w-3.5 h-3.5" />
+                    <span>Job: {activeJob.job_id}</span>
+                  </button>
+                </div>
+                <span className="text-[10px] font-mono text-slate-400">
+                  {inspectorTab === "file" ? "Viewing workspace file (Read-Only)" : "Inspecting development job"}
+                </span>
+              </div>
+            )}
+            {(inspectorTab === "file" && selectedFile) ? (
+              <div className="flex-1 flex flex-col space-y-3 overflow-hidden">
+                <div className="flex items-center justify-between pb-3 border-b border-slate-800 gap-2">
+                  <div className="flex items-center space-x-2 min-w-0">
+                    <FileCode className="w-5 h-5 text-cyan-400 flex-shrink-0" />
+                    <div className="min-w-0">
+                      <div className="flex items-center space-x-2 flex-wrap gap-y-1">
+                        <span className="font-mono text-xs font-bold text-cyan-300 truncate">{selectedFile}</span>
+                        <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-slate-800 text-slate-300 border border-slate-700 flex items-center space-x-1">
+                          <Eye className="w-3 h-3 text-cyan-400" />
+                          <span>READ-ONLY</span>
+                        </span>
+                      </div>
+                      {fileMetadata && (
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10px] text-slate-400 mt-1 font-mono">
+                          {fileMetadata.size !== undefined && (
+                            <span>
+                              Size: {fileMetadata.size >= 1024 ? `${(fileMetadata.size / 1024).toFixed(1)} KB` : `${fileMetadata.size} B`}
+                            </span>
+                          )}
+                          {fileMetadata.sha256 && (
+                            <span title={fileMetadata.sha256}>
+                              SHA: <span className="text-slate-300">{fileMetadata.sha256.substring(0, 12)}...</span>
+                            </span>
+                          )}
+                          {fileMetadata.mtime && (
+                            <span>
+                              Modified: {new Date(fileMetadata.mtime * 1000).toLocaleString()}
+                            </span>
+                          )}
+                          {fileMetadata.is_redacted && (
+                            <span className="text-amber-400 flex items-center space-x-1">
+                              <Shield className="w-3 h-3 inline" />
+                              <span>Secrets Redacted</span>
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex items-center space-x-1.5 flex-shrink-0">
+                    <button
+                      type="button"
+                      onClick={handleCopyFileContent}
+                      disabled={!fileContent || !!fileError || fileLoading}
+                      className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-semibold flex items-center space-x-1 disabled:opacity-40 transition-colors"
+                      title="Copy file content"
+                    >
+                      {copiedFile ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                      <span>{copiedFile ? "Copied" : "Copy"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={closeFileViewer}
+                      className="p-1 rounded text-slate-400 hover:text-slate-200 transition-colors"
+                      title="Close preview"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+
+                {fileError ? (
+                  <div className="p-4 rounded-lg bg-rose-500/10 border border-rose-500/40 text-rose-200 text-xs flex items-start space-x-2.5">
+                    <AlertTriangle className="w-4 h-4 text-rose-400 flex-shrink-0 mt-0.5" />
+                    <div className="space-y-1">
+                      <div className="font-bold text-rose-300">Unable to display file</div>
+                      <div className="font-mono text-[11px] text-rose-200/90 break-words">{fileError}</div>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex-1 overflow-auto bg-slate-950/80 rounded-lg p-3 border border-slate-800/80 font-mono text-xs text-slate-300 select-text">
+                    {fileLoading ? (
+                      <div className="text-center py-12 text-slate-400">Loading file content...</div>
+                    ) : fileContent ? (
+                      <div className="min-w-max">
+                        {fileContent.split("\n").map((line, idx) => (
+                          <div key={idx} className="flex hover:bg-slate-900/60 leading-5">
+                            <span className="w-11 pr-3 text-right select-none text-slate-500 flex-shrink-0">
+                              {idx + 1}
+                            </span>
+                            <span className="whitespace-pre text-slate-200">{line}</span>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="text-slate-400 italic"># File is empty</div>
+                    )}
+                  </div>
+                )}
+              </div>
+            ) : activeJob ? (
               <div className="flex-1 flex flex-col space-y-4 overflow-y-auto pr-1">
                 {/* Job Metadata Header */}
                 <div className="flex flex-wrap items-center justify-between pb-3 border-b border-slate-800 gap-2">
@@ -1114,48 +1322,6 @@ export default function DevelopmentStudioView({ auth }) {
                     </div>
                   </div>
                 )}
-              </div>
-            ) : selectedFile ? (
-              <div className="flex-1 flex flex-col space-y-3 overflow-hidden">
-                <div className="flex items-center justify-between pb-3 border-b border-slate-800">
-                  <div className="flex items-center space-x-2">
-                    <FileCode className="w-5 h-5 text-cyan-400 flex-shrink-0" />
-                    <div>
-                      <div className="font-mono text-xs font-bold text-cyan-300">{selectedFile}</div>
-                      {fileMetadata && (
-                        <div className="flex items-center space-x-3 text-[10px] text-slate-400 mt-0.5 font-mono">
-                          {fileMetadata.size !== undefined && <span>Size: {(fileMetadata.size / 1024).toFixed(1)} KB</span>}
-                          {fileMetadata.sha256 && (
-                            <span title={fileMetadata.sha256}>
-                              SHA: <span className="text-slate-300">{fileMetadata.sha256.substring(0, 12)}...</span>
-                            </span>
-                          )}
-                          {fileMetadata.is_redacted && (
-                            <span className="text-amber-400 flex items-center space-x-1">
-                              <Shield className="w-3 h-3 inline" />
-                              <span>Redacted</span>
-                            </span>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                  <button
-                    onClick={() => { setSelectedFile(null); setFileMetadata(null); }}
-                    className="p-1 rounded text-slate-400 hover:text-slate-200 transition-colors"
-                    title="Close preview"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                </div>
-
-                <div className="flex-1 overflow-y-auto bg-slate-950/80 rounded-lg p-3 border border-slate-800/80 font-mono text-xs text-slate-300 whitespace-pre">
-                  {fileLoading ? (
-                    <div className="text-center py-12 text-slate-400">Loading file content...</div>
-                  ) : (
-                    fileContent || "# File is empty"
-                  )}
-                </div>
               </div>
             ) : (
               <div className="flex-1 flex flex-col items-center justify-center text-center p-8 space-y-3">

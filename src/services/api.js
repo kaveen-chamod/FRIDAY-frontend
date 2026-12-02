@@ -561,25 +561,28 @@ export const api = {
   getWorkspaceStatus: (auth, wsId) =>
     apiRequest(`/api/self-coding/workspaces/${encodeURIComponent(wsId)}/status`, { auth }),
 
-  inspectWorkspaceTree: (auth, wsId, relativePath = "") =>
+  inspectWorkspaceTree: (auth, wsId, relativePath = "", maxDepth = 5, signal = null) =>
     apiRequest(`/api/self-coding/workspaces/${encodeURIComponent(wsId)}/tree`, {
       auth,
       method: "POST",
-      body: { relative_path: relativePath },
+      body: { relative_path: relativePath, max_depth: maxDepth },
+      signal,
     }),
 
-  readWorkspaceFile: (auth, wsId, path) =>
+  readWorkspaceFile: (auth, wsId, path, signal = null) =>
     apiRequest(`/api/self-coding/workspaces/${encodeURIComponent(wsId)}/read`, {
       auth,
       method: "POST",
       body: { path },
+      signal,
     }),
 
-  getWorkspaceFileInfo: (auth, wsId, path) =>
+  getWorkspaceFileInfo: (auth, wsId, path, signal = null) =>
     apiRequest(`/api/self-coding/workspaces/${encodeURIComponent(wsId)}/file-info`, {
       auth,
       method: "POST",
       body: { path },
+      signal,
     }),
 
   runWorkspaceTests: (auth, wsId, testTarget = null) =>
